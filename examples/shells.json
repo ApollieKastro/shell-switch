@@ -1,0 +1,44 @@
+{
+  "prompt": "Shell: ",
+  "backends": [
+    {
+      "id": "caelestia",
+      "label": "Caelestia",
+      "unit": "caelestia-niri.service",
+      "match": { "exe": ["qs"], "config": "caelestia", "path_contains": "/quickshell/caelestia" },
+      "extra_match": [
+        { "exe": ["qs"], "config": "wallpicker", "path_contains": "/quickshell/wallpicker" },
+        { "exe": ["caelestia-niri-shim"] }
+      ],
+      "post_start": [
+        ["qs", "-c", "wallpicker", "-n", "-d"],
+        ["caelestia-wall", "restore"]
+      ]
+    },
+    {
+      "id": "dms",
+      "label": "Dux Shell (DMS)",
+      "unit": "dms.service",
+      "match": { "exe": ["dms"], "requires": "run" }
+    },
+    {
+      "id": "noctalia",
+      "label": "Noctalia",
+      "unit": "noctalia.service",
+      "match": { "exe": ["noctalia"] }
+    },
+    {
+      "id": "inir",
+      "label": "iNiR",
+      "unit": "inir.service",
+      "match": { "exe": ["qs", "inir"], "path_contains": "/quickshell/inir" }
+    },
+    {
+      "id": "ii",
+      "label": "illogical-impulse (ii)",
+      "start_cmd": ["qs", "-c", "ii", "-n", "-d"],
+      "match": { "exe": ["qs"], "config": "ii", "path_contains": "/quickshell/ii" },
+      "config_path": "~/.config/quickshell/ii/shell.qml"
+    }
+  ]
+}

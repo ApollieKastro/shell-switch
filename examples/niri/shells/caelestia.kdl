@@ -1,0 +1,10 @@
+binds {
+    Mod+Return { spawn "foot"; }
+    Alt+Space hotkey-overlay-title="Launcher" { spawn "caelestia" "shell" "drawers" "toggle" "launcher"; }
+    Mod+P hotkey-overlay-title="Lock" { spawn "caelestia" "shell" "lock" "lock"; }
+    Mod+I hotkey-overlay-title="Settings" { spawn "caelestia" "shell" "nexus" "open"; }
+    Mod+N hotkey-overlay-title="Clipboard" { spawn "caelestia" "clipboard"; }
+    Mod+S hotkey-overlay-title="Control center" { spawn "caelestia" "shell" "drawers" "toggle" "utilities"; }
+    Mod+X { spawn "caelestia" "shell" "drawers" "toggle" "session"; }
+    Mod+Y { spawn "caelestia" "shell" "drawers" "toggle" "sidebar"; }
+}

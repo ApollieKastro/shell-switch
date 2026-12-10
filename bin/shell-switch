@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "shell-switch"
+CONFIG_PATH = CONFIG_DIR / "shells.json"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "shell-switch"
+LOG_PATH = STATE_DIR / "switch.log"
+CURRENT_MARK = "\u25cf"
+IDLE_MARK = "\u25cb"
+DEFAULT_PROMPT = "Shell: "
+DEFAULT_NIRI_DIR = HOME / ".config" / "niri"
+
+BACKENDS = [
+    {
+        "id": "caelestia",
+        "label": "Caelestia",
+        "unit": "caelestia-niri.service",
+        "match": {"exe": ["qs"], "config": "caelestia", "path_contains": "/quickshell/caelestia"},
+        "extra_match": [
+            {"exe": ["qs"], "config": "wallpicker", "path_contains": "/quickshell/wallpicker"},
+            {"exe": ["caelestia-niri-shim"]},
+        ],
+        "post_start": [
+            ["qs", "-c", "wallpicker", "-n", "-d"],
+            ["caelestia-wall", "restore"],
+        ],
+    },
+    {
+        "id": "dms",
+        "label": "Dux Shell (DMS)",
+        "unit": "dms.service",
+        "match": {"exe": ["dms"], "requires": "run"},
+    },
+    {
+        "id": "noctalia",
+        "label": "Noctalia",
+        "unit": "noctalia.service",
+        "match": {"exe": ["noctalia"]},
+    },
+    {
+        "id": "inir",
+        "label": "iNiR",
+        "unit": "inir.service",
+        "match": {"exe": ["qs", "inir"], "path_contains": "/quickshell/inir"},
+    },
+    {
+        "id": "ii",
+        "label": "illogical-impulse (ii)",
+        "unit": None,
+        "match": {"exe": ["qs"], "config": "ii", "path_contains": "/quickshell/ii"},
+        "start_cmd": ["qs", "-c", "ii", "-n", "-d"],
+        "config_path": "~/.config/quickshell/ii/shell.qml",
+    },
+]
+
+
+def log(message):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG_PATH.open("a") as handle:
+        handle.write("%s %s\n" % (time.strftime("%F %T"), message))
+
+
+def settings():
+    if not CONFIG_PATH.exists():
+        return {}
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit("не читается %s: %s" % (CONFIG_PATH, exc))
+    if not isinstance(data, dict):
+        raise SystemExit("%s: ожидается объект JSON" % CONFIG_PATH)
+    return data
+
+
+def load_backends():
+    data = settings()
+    entries = data.get("backends")
+    if isinstance(entries, list) and entries:
+        return entries
+    return BACKENDS
+
+
+def resolve(path):
+    return Path(os.path.expanduser(str(path)))
+
+
+def available(backend):
+    config_path = backend.get("config_path")
+    if not config_path:
+        return True
+    return resolve(config_path).exists()
+
+
+def own_process_ids():
+    forbidden = {os.getpid(), os.getppid()}
+    try:
+        forbidden.add(os.getsid(0))
+    except OSError:
+        pass
+    return forbidden
+
+
+def argv_of(pid):
+    try:
+        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def process_matches(rule, argv):
+    if not argv:
+        return False
+    base = os.path.basename(argv[0])
+    exe = rule.get("exe")
+    if exe and base not in exe:
+        return False
+    config = rule.get("config")
+    path_part = rule.get("path_contains")
+    if config or path_part:
+        config_ok = bool(config) and any(
+            argv[index] in ("-c", "--config") and argv[index + 1] == config
+            for index in range(len(argv) - 1)
+        )
+        path_ok = bool(path_part) and any(path_part in arg for arg in argv[1:])
+        if config and path_part:
+            if not (config_ok or path_ok):
+                return False
+        elif config:
+            if not config_ok:
+                return False
+        elif not path_ok:
+            return False
+    requires = rule.get("requires")
+    if requires and requires not in argv[1:]:
+        return False
+    return True
+
+
+def matching_pids(backend, include_extra=True):
+    rules = [backend["match"]]
+    if include_extra:
+        rules += list(backend.get("extra_match") or [])
+    forbidden = own_process_ids()
+    uid = os.getuid()
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in forbidden:
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+        except OSError:
+            continue
+        argv = argv_of(pid)
+        if any(process_matches(rule, argv) for rule in rules):
+            found.append(pid)
+    return found
+
+
+def is_running(backend):
+    return bool(matching_pids(backend, include_extra=False))
+
+
+def run_command(args, check=False):
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if check:
+            raise RuntimeError("%s: %s" % (" ".join(args), exc))
+        return None
+    if check and done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip()
+        raise RuntimeError("%s: %s" % (" ".join(args), detail or "exit %d" % done.returncode))
+    return done
+
+
+def stop_backend(backend):
+    unit = backend.get("unit")
+    if unit:
+        run_command(["systemctl", "--user", "stop", unit])
+    pids = matching_pids(backend)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline and matching_pids(backend):
+        time.sleep(0.2)
+    for pid in matching_pids(backend):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return bool(pids)
+
+
+def start_backend(backend):
+    unit = backend.get("unit")
+    if unit:
+        run_command(["systemctl", "--user", "start", unit], check=True)
+    else:
+        start_cmd = backend.get("start_cmd")
+        if not start_cmd:
+            raise RuntimeError("для %s не задана команда запуска" % backend["id"])
+        subprocess.Popen(
+            start_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    for command in backend.get("post_start") or []:
+        run_command(command)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if is_running(backend):
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def niri_dir():
+    configured = settings().get("niri_dir")
+    return resolve(configured) if configured else DEFAULT_NIRI_DIR
+
+
+def apply_keybinds(backend):
+    directory = niri_dir()
+    shells_dir = directory / "shells"
+    if not shells_dir.is_dir():
+        return False
+    name = backend.get("keybinds") or backend["id"]
+    source = shells_dir / ("%s.kdl" % name)
+    if not source.exists():
+        source = shells_dir / "empty.kdl"
+        if not source.exists():
+            source.write_text("")
+    link = directory / "shell-keybinds.kdl"
+    temporary = link.with_name("shell-keybinds.kdl.tmp")
+    try:
+        temporary.unlink()
+    except OSError:
+        pass
+    temporary.symlink_to(source)
+    os.replace(temporary, link)
+    for command in settings().get("reload") or [["niri", "msg", "action", "load-config-file"]]:
+        run_command(command)
+    log("keybinds %s -> %s" % (name, source.name))
+    return True
+
+
+def switch(target_id):
+    backends = load_backends()
+    by_id = {backend["id"]: backend for backend in backends}
+    target = by_id.get(target_id)
+    if target is None:
+        raise SystemExit("неизвестная оболочка: %s (есть: %s)" % (target_id, ", ".join(by_id)))
+    if not available(target):
+        raise SystemExit("оболочка %s недоступна: нет конфига" % target["id"])
+    for backend in backends:
+        if backend["id"] == target["id"]:
+            continue
+        if is_running(backend):
+            print("стоп: %s" % backend["label"], flush=True)
+            log("stop %s" % backend["id"])
+            stop_backend(backend)
+    if is_running(target):
+        print("перезапуск: %s" % target["label"], flush=True)
+        log("restart %s" % target["id"])
+        stop_backend(target)
+    print("старт: %s" % target["label"], flush=True)
+    log("start %s" % target["id"])
+    if not start_backend(target):
+        log("fail %s" % target["id"])
+        raise SystemExit("не удалось запустить %s" % target["label"])
+    if apply_keybinds(target):
+        print("хоткеи: %s" % (target.get("keybinds") or target["id"]), flush=True)
+    print("готово: %s" % target["label"], flush=True)
+    log("done %s" % target["id"])
+
+
+def status():
+    backends = load_backends()
+    running = [backend for backend in backends if is_running(backend)]
+    for backend in backends:
+        mark = CURRENT_MARK if backend in running else IDLE_MARK
+        suffix = "" if available(backend) else " (нет конфига)"
+        print("%s %s%s" % (mark, backend["label"], suffix))
+    link = niri_dir() / "shell-keybinds.kdl"
+    if link.is_symlink():
+        print("хоткеи: %s" % Path(os.readlink(link)).stem)
+    return 0 if len(running) == 1 else 1
+
+
+def selector_command(prompt):
+    configured = settings().get("selector")
+    if configured:
+        return [str(item) for item in configured]
+    if shutil.which("fuzzel"):
+        return ["fuzzel", "-d", "-p", prompt]
+    if shutil.which("rofi"):
+        return ["rofi", "-dmenu", "-p", prompt]
+    if shutil.which("wofi"):
+        return ["wofi", "-d", "-p", prompt]
+    if shutil.which("vicinae"):
+        return ["vicinae", "dmenu", "-p", prompt]
+    raise SystemExit("не найден ни один лаунчер: fuzzel, rofi, wofi, vicinae")
+
+
+def menu():
+    backends = [backend for backend in load_backends() if available(backend)]
+    if not backends:
+        raise SystemExit("нет доступных оболочек")
+    running = [backend for backend in backends if is_running(backend)]
+    lines = ["%s %s" % (CURRENT_MARK if backend in running else IDLE_MARK, backend["label"]) for backend in backends]
+    command = selector_command(settings().get("prompt") or DEFAULT_PROMPT)
+    try:
+        choice = subprocess.run(command, input="\n".join(lines) + "\n", capture_output=True, text=True)
+    except OSError as exc:
+        raise SystemExit("лаунчер не запустился: %s" % exc)
+    picked = choice.stdout.strip()
+    if choice.returncode != 0 or not picked:
+        return 1
+    for mark in (CURRENT_MARK, IDLE_MARK):
+        if picked.startswith(mark):
+            picked = picked[len(mark):].strip()
+            break
+    for backend in backends:
+        if backend["label"] == picked:
+            switch(backend["id"])
+            return 0
+    raise SystemExit("не удалось распознать выбор: %s" % picked)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="shell-switch", description="Переключение между Wayland desktop shell")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("list", help="показать идентификаторы оболочек")
+    sub.add_parser("status", help="показать, что запущено")
+    sub.add_parser("menu", help="выбрать оболочку через лаунчер")
+    switch_parser = sub.add_parser("switch", help="переключиться на оболочку")
+    switch_parser.add_argument("shell")
+    args = parser.parse_args()
+    if args.command == "list":
+        for backend in load_backends():
+            suffix = "" if available(backend) else " (нет конфига)"
+            print("%-12s %s%s" % (backend["id"], backend["label"], suffix))
+        return 0
+    if args.command == "switch":
+        switch(args.shell)
+        return 0
+    if args.command == "menu":
+        return menu()
+    return status()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
