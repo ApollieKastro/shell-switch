@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Switch Shell
+Name[ru]=Переключить оболочку
+Comment=Switch between installed desktop shells
+Comment[ru]=Переключение между установленными оболочками
+Exec=shell-switch menu
+Icon=preferences-desktop-theme
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=shell;switch;caelestia;dms;noctalia;inir;ii;

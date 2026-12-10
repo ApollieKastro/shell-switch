@@ -1,0 +1,5 @@
+binds {
+    Mod+Shift+D repeat=false hotkey-overlay-title="Switch shell" {
+        spawn "shell-switch" "menu";
+    }
+}

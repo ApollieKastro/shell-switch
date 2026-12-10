@@ -1,0 +1,4 @@
+// Отдельный binds-блок в config.kdl повторять нельзя, поэтому бинд
+// переключателя живёт в отдельном файле и подключается include'ом.
+include "shell-keybinds.kdl"
+include "shell-switch.kdl"
